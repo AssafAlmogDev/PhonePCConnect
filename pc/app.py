@@ -44,6 +44,8 @@ QListWidget, QComboBox, QLineEdit, QSpinBox { background:#1d2128; border:1px sol
 QCheckBox { spacing:8px }
 QLabel#title { font-size:22px; font-weight:600 }
 QLabel#status { background:#1d2128; border-radius:10px; padding:14px; font-size:15px }
+QWidget#row, QWidget#row QLabel { background:transparent }
+QPushButton#gear { padding:0; font-family:'Segoe UI Symbol'; font-size:20px }
 QLabel#dim { color:#9aa3ae; font-size:12px }
 """
 
@@ -170,27 +172,13 @@ class Main(QtWidgets.QWidget):
         lay.addWidget(self.off)
 
         lay.addWidget(QtWidgets.QLabel("Phones that may connect", objectName="dim"))
-        self.list = QtWidgets.QListWidget()
-        self.list.setFixedHeight(70)
-        self.list.itemSelectionChanged.connect(self.show_perms)
+        self.list = QtWidgets.QListWidget(selectionMode=QtWidgets.QAbstractItemView.NoSelection, focusPolicy=QtCore.Qt.NoFocus)
+        self.list.setFixedHeight(158)
+        self.list.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.list.itemDoubleClicked.connect(lambda it: self.edit_phone(it.data(QtCore.Qt.UserRole)))
         lay.addWidget(self.list)
-        lay.addWidget(QtWidgets.QLabel("The selected phone may", objectName="dim"))
-        grid = QtWidgets.QGridLayout()
-        self.perms = {}
-        for i, (k, label) in enumerate(store.PERMS.items()):
-            b = self.perms[k] = QtWidgets.QCheckBox(label, enabled=False)
-            b.clicked.connect(lambda on, k=k: self.selected() and self.srv.allow(self.selected(), k, on))
-            grid.addWidget(b, i // 2, i % 2)
-        lay.addLayout(grid)
-        self.trust = QtWidgets.QCheckBox("Connect without asking for the code again", enabled=False)
-        self.trust.clicked.connect(lambda on: self.st.set(self.selected(), trust=on))
-        lay.addWidget(self.trust)
-        self.ren = QtWidgets.QPushButton("Rename", enabled=False, clicked=self.rename)
-        self.rm = QtWidgets.QPushButton("Remove selected phone", enabled=False, clicked=self.remove)
-        pair = QtWidgets.QHBoxLayout()
-        pair.addWidget(self.ren)
-        pair.addWidget(self.rm)
-        lay.addLayout(pair)
+        lay.addWidget(QtWidgets.QLabel("\u2699  what that phone may do, and if it needs the code", objectName="dim", wordWrap=True))
+        self.phone_window()
 
         form = QtWidgets.QFormLayout()
         self.quality = self.combo({**{k: k for k in capture.QUALITY}, "Custom (see Advanced)": "custom"}, "quality")
@@ -271,6 +259,85 @@ class Main(QtWidgets.QWidget):
         self.speed = QtCore.QTimer(self, interval=1000, timeout=self.show_speed)
         self.speed.start()
 
+    def phone_window(self):
+        """Settings of one phone, opened by its gear. Every change counts at once."""
+        self.editing = None
+        d = self.phone = QtWidgets.QDialog(self, QtCore.Qt.WindowTitleHint | QtCore.Qt.WindowCloseButtonHint)
+        d.setWindowTitle("Phone settings")
+        d.setFixedWidth(380)
+        d.finished.connect(lambda _: self.edit_phone(None))
+        lay = QtWidgets.QVBoxLayout(d)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(11)
+        self.phone_name = QtWidgets.QLabel(objectName="title", wordWrap=True, textFormat=QtCore.Qt.PlainText)
+        self.phone_last = QtWidgets.QLabel(objectName="dim")
+        lay.addWidget(self.phone_name)
+        lay.addWidget(self.phone_last)
+        self.trust = QtWidgets.QCheckBox("Never ask this phone for a code")
+        self.trust.clicked.connect(self.set_trust)
+        lay.addWidget(self.trust)
+        lay.addWidget(QtWidgets.QLabel("Only for this phone: it connects right away, with no code and no Allow button. "
+                                       "Whoever holds it can then control this PC.", objectName="dim", wordWrap=True))
+        lay.addWidget(QtWidgets.QLabel("This phone may", objectName="dim"))
+        self.perms = {}
+        for k, label in store.PERMS.items():
+            b = self.perms[k] = QtWidgets.QCheckBox(label)
+            b.clicked.connect(lambda on, k=k: self.editing and self.srv.allow(self.editing, k, on))
+            lay.addWidget(b)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QPushButton("Rename", autoDefault=False, clicked=self.rename))
+        row.addWidget(QtWidgets.QPushButton("Remove", autoDefault=False, clicked=self.remove))
+        row.addWidget(QtWidgets.QPushButton("Done", default=True, clicked=d.accept))
+        lay.addLayout(row)
+
+    def edit_phone(self, i):
+        self.editing = i if i in self.st.phones() else None
+        if not self.editing:
+            self.phone.hide()
+            return
+        last = self.st.last(i)
+        self.phone_name.setText(self.st.phones()[i])
+        self.phone_last.setText(f"Last here {last}" if last else "Not connected yet")
+        self.trust.setChecked(self.st.trusted(i))
+        for k, b in self.perms.items():
+            b.setChecked(self.st.allowed(i, k))
+        self.phone.show()
+
+    def set_trust(self, on):
+        self.st.set(self.editing, trust=on)
+        self.show_phones()
+
+    def show_phones(self):
+        """The list: name, what is special about it, gear."""
+        self.list.clear()
+        self.gears = {}
+        for i, n in self.st.phones().items():
+            about = [f"last here {self.st.last(i)}"] if self.st.last(i) else []
+            if self.st.trusted(i):
+                about.append("never needs a code")
+            row = QtWidgets.QWidget(objectName="row")
+            row.setFixedSize(326, 46)  # leaves room for the scroll bar
+            lay = QtWidgets.QHBoxLayout(row)
+            lay.setContentsMargins(8, 2, 4, 2)
+            text = QtWidgets.QVBoxLayout()
+            text.setSpacing(0)
+            for label in (QtWidgets.QLabel(n, textFormat=QtCore.Qt.PlainText, toolTip=n), QtWidgets.QLabel("  \u00b7  ".join(about), objectName="dim")):
+                label.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)  # a long name must not push the gear away
+                text.addWidget(label)
+            lay.addLayout(text, 1)
+            gear = self.gears[i] = QtWidgets.QPushButton("\u2699", objectName="gear", toolTip="Settings of this phone")
+            gear.setAccessibleName(f"Settings of {n}")
+            gear.setFixedSize(38, 38)
+            gear.clicked.connect(lambda _, i=i: self.edit_phone(i))
+            lay.addWidget(gear)
+            it = QtWidgets.QListWidgetItem()
+            it.setData(QtCore.Qt.UserRole, i)
+            it.setSizeHint(QtCore.QSize(326, 48))
+            self.list.addItem(it)
+            self.list.setItemWidget(it, row)
+        if self.editing:
+            self.edit_phone(self.editing)
+
     def combo(self, options, key):
         c = QtWidgets.QComboBox()
         c.addItems(list(options))
@@ -335,23 +402,9 @@ class Main(QtWidgets.QWidget):
             print("autostart:", e)
         self.auto.setChecked(autostart())
 
-    def selected(self):
-        it = self.list.selectedItems()
-        return it[0].data(QtCore.Qt.UserRole) if it else None
-
-    def show_perms(self):
-        i = self.selected()
-        self.rm.setEnabled(bool(i))
-        self.ren.setEnabled(bool(i))
-        self.trust.setEnabled(bool(i))
-        self.trust.setChecked(bool(i) and self.st.trusted(i))
-        for k, b in self.perms.items():
-            b.setEnabled(bool(i))
-            b.setChecked(bool(i) and self.st.allowed(i, k))
-
     def rename(self):
-        i = self.selected()
-        name, ok = QtWidgets.QInputDialog.getText(self, "Rename", "Name of this phone", text=self.st.phones().get(i, ""))
+        i = self.editing
+        name, ok = QtWidgets.QInputDialog.getText(self.phone, "Rename", "Name of this phone", text=self.st.phones().get(i, ""))
         if ok and name.strip():
             self.set_name(i, server.clean(name))
 
@@ -404,15 +457,7 @@ class Main(QtWidgets.QWidget):
         self.tray_off.setEnabled(bool(name or self.away))
         self.tray.setToolTip(f"PC Remote: {name} is connected" if name else "PC Remote")
         self.banner.show_for(name) if name and self.st.s["banner"] else self.banner.hide()
-        keep = self.selected() or (self.srv.client.id if self.srv.client else None)
-        self.list.clear()
-        for i, n in self.st.phones().items():
-            it = QtWidgets.QListWidgetItem(n + (f"   (last here {self.st.last(i)})" if self.st.last(i) else ""))
-            it.setData(QtCore.Qt.UserRole, i)
-            self.list.addItem(it)
-            if i == keep or len(self.st.phones()) == 1:
-                it.setSelected(True)
-        self.show_perms()
+        self.show_phones()
         self.show_ip()
 
     def on_pair(self, req):
@@ -433,8 +478,8 @@ class Main(QtWidgets.QWidget):
         self.srv.disconnect("Disconnected on the PC.")
 
     def remove(self):
-        for it in self.list.selectedItems():
-            self.srv.forget(it.data(QtCore.Qt.UserRole))
+        if self.editing:
+            self.srv.forget(self.editing)
         self.on_state(self.srv.client.name if self.srv.client else "")
 
     def open_window(self):

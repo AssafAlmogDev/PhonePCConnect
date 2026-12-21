@@ -37,7 +37,7 @@ def main():
     folder = tempfile.mkdtemp()
     st = store.Store(folder)
     w = pcapp.Main(st, port=47831, beacon_port=47832)
-    w.banner.setAttribute(HIDDEN)
+    w.banner.setAttribute(HIDDEN); w.phone.setAttribute(HIDDEN)
     w.srv.injector, log = Recorder, Recorder.log
     ph = Phone(sys.argv[1], os.devnull, pcapp.server.lan_ips()[0])
     up = lambda: until(lambda: w.dialog)
@@ -89,6 +89,7 @@ def main():
         r = did("copy"); check("copy", ph.wait("clip") == "from the PC" and [x[1] for x in r] == [0x11, 0x43, 0x43, 0x11], r)
         r = did("paste \u05e9\u05dc\u05d5\u05dd"); check("paste", Board.value == "\u05e9\u05dc\u05d5\u05dd" and [x[1] for x in r] == [0x11, 0x56, 0x56, 0x11], r)
 
+        pid = "07" * 16; spin(.1); w.gears[pid].click(); check("gear opens this phone", w.phone.isVisible() and w.editing == pid and not w.trust.isChecked())
         tests = {"type": ("text a", "key 25 0", "char a 1"), "mouse": ("move .5 .5", "button L down 0 .5 .5", "scroll 0 -120", "rel 5 5"), "clip": ("copy", "paste no")}
         for k, cmds in tests.items():
             box = w.perms[k]
@@ -122,7 +123,7 @@ def main():
         w.set_name(pid, "Kitchen phone"); w.perms["clip"].click()
         back = lambda: (ph.do("close"), ph.wait("closed"), until(lambda: not w.srv.client), ph.drain(), ph.do("connect"))
         back(); c = ph.wait("code"); up(); check("asks again each time", not w.srv.client); w.dialog.edit.setText(c); ph.wait("config")
-        check("name and permissions stay", "Kitchen phone" in w.status.text() and not st.allowed(pid, "clip") and "last here" in w.list.item(0).text() and len(st.phones()) == 1)
+        check("name and permissions stay", "Kitchen phone" in w.status.text() and not st.allowed(pid, "clip") and w.phone_last.text().startswith("Last here") and len(st.phones()) == 1)
         away = lambda: (ph.do("minimise"), ph.wait("closed"), until(lambda: not w.srv.client), ph.drain())
         w.srv.dropped.clear()
         for _ in range(2):
@@ -137,11 +138,23 @@ def main():
         back(); ph.wait("config"); check("don't ask again", st.trusted(pid) and w.trust.isChecked() and not w.dialog)
         ph.drain(); w.disconnect_phone(); check("disconnected, and stays so", "Disconnected on the PC" in ph.wait("end")); spin(1); check("really", not w.srv.client)
         ph.do("connect"); ph.wait("config"); w.trust.click(); w.disconnect_phone(); ph.wait("end"); ph.drain(); ph.do("connect"); ph.wait("code"); up(); check("unticked: asks again", not st.trusted(pid)); w.dialog.reject(); ph.wait("end")
-        w.srv.ignore.clear(); w.trust.click(); ph.do("connect"); ph.wait("config")
-        w.list.item(0).setSelected(True); w.remove(); check("removed", "removed" in ph.wait("end") and not st.phones())
+        w.srv.ignore.clear()
+        for i in ("cc", "dd", "ee"): st.add(i * 16, "A phone with a very long name, 40 letters!", b"y" * 32)
+        w.show_advanced(False); w.on_state(""); spin(.1); g = w.gears["cc" * 16]; spot = g.mapTo(w.list, g.rect().topRight()).x(); name = g.parent().findChild(QtWidgets.QLabel).width()
+        check("name and gear in view, also with a long name", 270 < spot < 345 and name > 200, (spot, name)); w.grab().save(os.path.join(folder, "many.png"))
+        for i in ("cc", "dd", "ee"): w.srv.forget(i * 16)
+        st.add("bb" * 16, "Tablet", b"y" * 32); w.on_state(""); w.gears["bb" * 16].click(); check("other gear, other phone", w.phone_name.text() == "Tablet" and all(b.isChecked() for b in w.perms.values()))
+        w.perms["type"].click(); w.trust.click(); check("only that phone changes", st.trusted("bb" * 16) and not st.trusted(pid) and st.allowed(pid, "type") and not st.allowed("bb" * 16, "type"))
+        ph.do("connect"); ph.wait("code"); up(); check("the first one is still asked", True); w.dialog.reject(); ph.wait("end"); w.srv.ignore.clear()
+        w.remove(); check("removed only that one", list(st.phones()) == [pid] and not w.phone.isVisible())
+        w.gears[pid].click(); w.trust.click(); ph.do("connect"); ph.wait("config"); check("no code for this one", not w.dialog)
+        w.phone.accept(); check("Done closes it", not w.phone.isVisible() and w.editing is None); w.gears[pid].click()
+        w.remove(); check("removed", "removed" in ph.wait("end") and not st.phones())
     finally:
         if len(st.phones()) == 0:
-            st.add("aa" * 16, "My phone", b"x" * 32); st.seen("aa" * 16); w.on_state("")
+            for i, n in (("aa", "My phone"), ("bb", "Tablet")):
+                st.add(i * 16, n, b"x" * 32); st.seen(i * 16)
+            st.set("aa" * 16, trust=True); w.on_state(""); w.edit_phone("aa" * 16); spin(.1); w.phone.grab().save(os.path.join(folder, "phone.png"))
         w.srv.name = "MY-PC"; pcapp.server.lan_ips = lambda: ["192.168.1.20"]; w.show_ip(); w.show_advanced(True); w.code.setCurrentIndex(0); w.letters.click(); w.digits.setValue(8); spin(.1); w.adjustSize()
         w.grab().save(os.path.join(folder, "window.png")); w.quality.setCurrentIndex(w.quality.count() - 1); spin(.1); w.grab().save(os.path.join(folder, "custom.png")); print("files in", folder)
         ph.p.kill(); w.close(); spin(0.3)

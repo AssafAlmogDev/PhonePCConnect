@@ -57,7 +57,10 @@ the text to the phone, *Paste* puts the phone's copied text on the PC. In games 
 
 ## On the PC
 
-For **each phone**: see the screen, use the mouse, type, copy and paste, hear the sound, connect without the code, rename, remove.
+Every phone in the list has its own **⚙ gear**: never ask this phone for a code, see the screen, use the mouse, type, copy and paste,
+hear the sound, rename, remove.
+
+<img src="docs/pc-phone.png" width="340" alt="Settings of one phone: never ask for a code, and what it may do on the PC">
 
 **Advanced settings:**
 - **Pairing:** a new code each time (4 to 20 long, digits or letters too), your own code with any characters, or no code and just an *Allow* button

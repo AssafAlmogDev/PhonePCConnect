@@ -259,6 +259,7 @@ def main():
 
         # permissions, one by one, while connected
         ph.drain()
+        w.edit_phone("07" * 16); spin(0.2); w.phone.move(0, 0)
         check("permission boxes follow the phone", all(b.isEnabled() and b.isChecked() for b in w.perms.values()))
         w.perms["type"].click(); check("phone is told", "typing" in ph.wait("allowed"))
         pad.text.clear(); ph.do("text no"); ph.do("key 25 0"); ph.do("char a 1"); spin(0.4)
@@ -300,7 +301,7 @@ def main():
         ph.do("frames"); a = ph.wait("frames"); spin(1); ph.do("frames"); check("picture flows again", int(ph.wait("frames")) > int(a))
         w.disconnect_phone(); check("disconnect button", "Disconnected on the PC" in ph.wait("end"))
         ph.do("wrongport"); ph.do("connect"); ph.wait("config", 20); check("blocked by firewall: PC dials the phone", True)
-        w.list.item(0).setSelected(True); w.remove()
+        w.edit_phone("07" * 16); w.remove()
         check("removing a phone kicks it out", "removed" in ph.wait("end") and not st.phones())
         ph.do("find"); ph.do("connect"); check("and it can't come back", "doesn't know" in ph.wait("end", 25))
 
