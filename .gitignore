@@ -1,0 +1,15 @@
+# built files: they go on the Releases page instead
+*.exe
+*.apk
+# build output and local setup
+android/build/
+android/app/build/
+android/.gradle/
+android/.kotlin/
+android/local.properties
+pc/venv/
+pc/build/
+pc/dist/
+__pycache__/
+*.pyc
+*.log

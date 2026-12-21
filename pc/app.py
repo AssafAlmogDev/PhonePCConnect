@@ -1,0 +1,490 @@
+"""PC Remote - PC app: lets paired phones on the same Wi-Fi see and control this PC."""
+import ctypes
+import os
+import sys
+import threading
+import time
+import winreg
+
+if __name__ == "__main__" and sys.stdout is None:  # windowed .exe has no console: keep a small log of this run
+    class Log:
+        def __init__(self, path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            self.f, self.fresh, self.n = open(path, "w", encoding="utf8"), True, 0
+
+        def write(self, t):
+            if self.n > 1_000_000:
+                return
+            if self.fresh:
+                self.f.write(time.strftime("%H:%M:%S "))
+            self.f.write(t)
+            self.n += len(t)
+            self.fresh = t.endswith("\n")
+            self.f.flush()
+
+        def flush(self):
+            pass
+    try:
+        sys.stdout = sys.stderr = Log(os.path.join(os.environ.get("APPDATA", "."), "PCRemote", "log.txt"))
+    except OSError:
+        sys.stdout = sys.stderr = open(os.devnull, "w")
+
+from PyQt5 import QtCore, QtGui, QtWidgets
+
+import capture
+import server
+import store
+
+STYLE = """
+QWidget { background:#14171c; color:#e8eaed; font-family:'Segoe UI'; font-size:14px }
+QPushButton { background:#262b33; border:none; border-radius:8px; padding:9px 14px }
+QPushButton:hover { background:#323944 }
+QPushButton:disabled { color:#6b727c }
+QListWidget, QComboBox, QLineEdit { background:#1d2128; border:1px solid #2c323b; border-radius:8px; padding:6px }
+QCheckBox { spacing:8px }
+QLabel#title { font-size:22px; font-weight:600 }
+QLabel#status { background:#1d2128; border-radius:10px; padding:14px; font-size:15px }
+QLabel#dim { color:#9aa3ae; font-size:12px }
+"""
+
+
+RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def autostart(on=None):
+    """Start with Windows: read it, or set it. Only the user's own check box ever sets it."""
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN, 0, winreg.KEY_READ | winreg.KEY_WRITE) as k:
+        if on:
+            winreg.SetValueEx(k, "PCRemote", 0, winreg.REG_SZ, f'"{sys.executable}" --hidden')
+        elif on is False and autostart():
+            winreg.DeleteValue(k, "PCRemote")
+        try:
+            return sys.executable.lower() in winreg.QueryValueEx(k, "PCRemote")[0].lower()
+        except OSError:
+            return False
+
+
+class Banner(QtWidgets.QLabel):
+    """Small always-visible note while a phone is connected. Clicks go through it, and the phone doesn't see it."""
+
+    def __init__(self):
+        super().__init__(None, QtCore.Qt.FramelessWindowHint | QtCore.Qt.WindowStaysOnTopHint | QtCore.Qt.Tool
+                         | QtCore.Qt.WindowTransparentForInput | QtCore.Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(QtCore.Qt.WA_ShowWithoutActivating)
+        self.setStyleSheet("background:#1b7f4b;color:white;padding:4px 14px;font:600 13px 'Segoe UI'")
+        self.setWindowOpacity(0.85)
+
+    def show_for(self, name):
+        self.setText(f"\u25cf  {name} is controlling this PC")
+        self.adjustSize()
+        g = QtWidgets.QApplication.primaryScreen().geometry()
+        self.move(g.x() + (g.width() - self.width()) // 2, g.y())
+        # 0x11 = leave it out of screen capture (Windows 10 2004+; on older ones it just shows on the phone too)
+        ctypes.windll.user32.SetWindowDisplayAffinity(ctypes.c_void_p(int(self.winId())), 0x11)
+        self.show()
+
+
+class PairDialog(QtWidgets.QDialog):
+    def __init__(self, req, parent):
+        super().__init__(parent, QtCore.Qt.WindowStaysOnTopHint | QtCore.Qt.WindowTitleHint | QtCore.Qt.WindowCloseButtonHint)
+        self.req, self.tries, self.accepted_ = req, 3, False
+        self.setWindowTitle("Pair a phone")
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(24, 20, 24, 20)
+        t = QtWidgets.QLabel(textFormat=QtCore.Qt.PlainText, wordWrap=True)
+        t.setText(f"\u201c{req.name}\u201d ({req.ip}) wants to see and control this PC.\n\n"
+                  + (f"If that is your phone, type the {len(req.code)} digits it shows. If not, press No." if req.ask_code
+                     else "Is that your phone, and did you just tap this PC on it?"))
+        self.edit = QtWidgets.QLineEdit(alignment=QtCore.Qt.AlignCenter, maxLength=16)
+        self.edit.setFont(QtGui.QFont("Consolas"))
+        self.edit.setStyleSheet("font-size:30px;font-family:Consolas")
+        self.edit.textChanged.connect(self.typed)
+        self.note = QtWidgets.QLabel("")
+        self.note.setStyleSheet("color:#ffaa50")
+        no = QtWidgets.QPushButton("No", autoDefault=False)
+        no.clicked.connect(self.reject)
+        yes = QtWidgets.QPushButton("Allow", autoDefault=False)
+        yes.clicked.connect(self.yes)
+        self.trust = QtWidgets.QCheckBox("Don't ask this phone again")
+        for w in (t, self.edit, self.note, self.trust, no) if req.ask_code else (t, self.trust, no, yes):
+            lay.addWidget(w)
+        self.finished.connect(lambda _: req.answer(self.accepted_, self.trust.isChecked()))
+        self.timer = QtCore.QTimer(self, interval=300, timeout=lambda: req.gone and self.reject())
+        self.timer.start()
+
+    def yes(self):
+        self.accepted_ = True
+        self.accept()
+
+    def typed(self, text):
+        d = "".join(c for c in text if c.isdigit())
+        if len(d) < len(self.req.code):
+            return
+        if d == self.req.code:
+            self.yes()
+            return
+        self.tries -= 1
+        if not self.tries:
+            self.reject()
+            return
+        self.note.setText("That is not the code on the phone. Try again.")
+        self.edit.clear()
+
+
+class Main(QtWidgets.QWidget):
+    state = QtCore.pyqtSignal(str)
+    pair = QtCore.pyqtSignal(object)
+    clip = QtCore.pyqtSignal(object, object)
+
+    def __init__(self, st, **ports):
+        super().__init__()
+        self.st, self.dialog = st, None
+        self.banner = Banner()
+        self.setWindowTitle("PC Remote")
+        self.setStyleSheet(STYLE)
+        self.state.connect(self.on_state)
+        self.pair.connect(self.on_pair)
+        self.clip.connect(self.on_clip)
+
+        both = QtWidgets.QHBoxLayout(self)
+        both.setContentsMargins(0, 0, 0, 0)
+        both.setSpacing(0)
+        both.setSizeConstraint(QtWidgets.QLayout.SetFixedSize)  # the window always fits what is in it
+        main, self.adv = QtWidgets.QWidget(), QtWidgets.QWidget()
+        main.setFixedWidth(400)
+        self.adv.setFixedWidth(360)
+        both.addWidget(main)
+        both.addWidget(self.adv)
+        lay = QtWidgets.QVBoxLayout(main)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(9)
+        lay.addWidget(QtWidgets.QLabel("PC Remote", objectName="title"))
+        self.status = QtWidgets.QLabel(objectName="status", wordWrap=True, textFormat=QtCore.Qt.PlainText)
+        lay.addWidget(self.status)
+        self.off = QtWidgets.QPushButton("Disconnect the phone", clicked=self.disconnect_phone)
+        lay.addWidget(self.off)
+
+        lay.addWidget(QtWidgets.QLabel("Phones that may connect", objectName="dim"))
+        self.list = QtWidgets.QListWidget()
+        self.list.setFixedHeight(70)
+        self.list.itemSelectionChanged.connect(self.show_perms)
+        lay.addWidget(self.list)
+        lay.addWidget(QtWidgets.QLabel("The selected phone may", objectName="dim"))
+        grid = QtWidgets.QGridLayout()
+        self.perms = {}
+        for i, (k, label) in enumerate(store.PERMS.items()):
+            b = self.perms[k] = QtWidgets.QCheckBox(label, enabled=False)
+            b.clicked.connect(lambda on, k=k: self.selected() and self.srv.allow(self.selected(), k, on))
+            grid.addWidget(b, i // 2, i % 2)
+        lay.addLayout(grid)
+        self.trust = QtWidgets.QCheckBox("Connect without asking for the code again", enabled=False)
+        self.trust.clicked.connect(lambda on: self.st.set(self.selected(), trust=on))
+        lay.addWidget(self.trust)
+        self.ren = QtWidgets.QPushButton("Rename", enabled=False, clicked=self.rename)
+        self.rm = QtWidgets.QPushButton("Remove selected phone", enabled=False, clicked=self.remove)
+        pair = QtWidgets.QHBoxLayout()
+        pair.addWidget(self.ren)
+        pair.addWidget(self.rm)
+        lay.addLayout(pair)
+
+        form = QtWidgets.QFormLayout()
+        self.quality = self.combo({**{k: k for k in capture.QUALITY}, "Custom (see Advanced)": "custom"}, "quality")
+        self.quality.currentIndexChanged.connect(lambda _: self.show_custom())
+        form.addRow("Picture", self.quality)
+        form.addRow("Smoothness", self.combo({"60 fps": 60, "45 fps": 45, "30 fps (lighter)": 30, "20 fps": 20, "15 fps (lightest)": 15}, "fps"))
+        mons = {f"{i + 1}: {g[2]}x{g[3]}": n for i, (n, g) in enumerate(capture.monitors().items())}
+        if len(mons) > 1:
+            form.addRow("Screen", self.combo(mons, "screen"))
+        lay.addLayout(form)
+        self.adv_btn = QtWidgets.QPushButton("Advanced settings  \u25b8", clicked=lambda: self.show_advanced(self.adv.isHidden()))
+        lay.addWidget(self.adv_btn)
+        outer = lay
+        lay = QtWidgets.QVBoxLayout(self.adv)
+        lay.setContentsMargins(4, 18, 20, 18)
+        lay.setSpacing(12)
+        lay.addWidget(QtWidgets.QLabel("Advanced settings", objectName="title"))
+        form = self.code_form = QtWidgets.QFormLayout()
+        self.code = self.combo({"New digits each time (safest)": "digits", "My own code": "own", "No code, just ask me": "none"}, "code")
+        self.code.currentIndexChanged.connect(self.show_code)
+        form.addRow("Pairing", self.code)
+        self.digits = self.combo({f"{n} digits": n for n in (4, 6, 8, 10)}, "digits")
+        form.addRow("Length", self.digits)
+        self.own = QtWidgets.QLineEdit(st.own_code(), maxLength=64, placeholderText="any letters, numbers, signs")
+        self.own.textChanged.connect(self.set_own)
+        form.addRow("My code", self.own)
+        lay.addLayout(form)
+        self.code_note = QtWidgets.QLabel(objectName="dim", wordWrap=True)
+        lay.addWidget(self.code_note)
+        self.pairing = QtWidgets.QCheckBox("Let new phones pair", checked=st.s["pairing"])
+        self.pairing.clicked.connect(self.set_pairing)
+        lay.addWidget(self.pairing)
+        self.show_label = QtWidgets.QCheckBox("Show the green label while a phone is connected", checked=st.s["banner"])
+        self.show_label.clicked.connect(self.set_label)
+        lay.addWidget(self.show_label)
+        self.custom_form = QtWidgets.QFormLayout()
+        self.custom = [
+            ("Resolution", self.combo({"540p": 540, "720p": 720, "900p": 900, "1080p": 1080, "1440p": 1440, "Full": 10000}, "height")),
+            ("Most data", self.combo({f"{n} Mbit/s": n for n in (2, 4, 6, 10, 15, 25, 40, 60)}, "mbps")),
+            ("Sharpness", self.combo({"Softer (less data)": 27, "Normal": 21, "Sharp": 17, "Very sharp": 13}, "sharp"))]
+        for label, box in self.custom:
+            self.custom_form.addRow(label, box)
+        lay.addLayout(self.custom_form)
+        self.auto = QtWidgets.QCheckBox("Start with Windows", checked=autostart(), enabled=bool(getattr(sys, "frozen", False)))
+        self.auto.clicked.connect(self.set_auto)
+        lay.addWidget(self.auto)
+        lay.addStretch()
+        lay = outer
+        self.adv.hide()
+        self.show_code()
+        self.show_custom()
+
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QPushButton("Hide (keep running)", clicked=self.hide_window))
+        row.addWidget(QtWidgets.QPushButton("Quit", clicked=self.close))
+        lay.addLayout(row)
+        self.ip = QtWidgets.QLabel(objectName="dim", alignment=QtCore.Qt.AlignCenter, wordWrap=True)
+        lay.addWidget(self.ip)
+
+        self.tray = QtWidgets.QSystemTrayIcon(QtWidgets.QApplication.windowIcon(), self, toolTip="PC Remote")
+        menu = self.menu = QtWidgets.QMenu()
+        menu.addAction("Open PC Remote", self.open_window)
+        self.tray_off = menu.addAction("Disconnect the phone", self.disconnect_phone)
+        menu.addSeparator()
+        menu.addAction("Quit", self.close)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(lambda why: why == QtWidgets.QSystemTrayIcon.Trigger and self.open_window())
+
+        self.srv = server.Server(st, self.config, self.state.emit, self.pair.emit,
+                                 lambda c, t: self.clip.emit(c, t), **ports)
+        self.on_state("")
+        self.net = QtCore.QTimer(self, interval=10000, timeout=self.show_ip)
+        self.net.start()
+        self.speed = QtCore.QTimer(self, interval=1000, timeout=self.show_speed)
+        self.speed.start()
+
+    def combo(self, options, key):
+        c = QtWidgets.QComboBox()
+        c.addItems(list(options))
+        values = list(options.values())
+        c.setCurrentIndex(values.index(self.st.s[key]) if self.st.s[key] in values else 0)
+
+        def change(i):  # a running stream notices by itself
+            self.st.s[key] = values[i]
+            self.st.save()
+        c.currentIndexChanged.connect(change)
+        return c
+
+    def show_advanced(self, on):
+        self.adv.setVisible(on)
+        self.adv_btn.setText("Advanced settings  " + ("\u25c2" if on else "\u25b8"))
+
+    def show_code(self, *_):
+        m = self.st.s["code"]
+        for field, on in ((self.digits, m == "digits"), (self.own, m == "own")):
+            field.setVisible(on)
+            self.code_form.labelForField(field).setVisible(on)
+        if m == "own":
+            good = self.st.code_mode() == "own"
+            t = ("Type this code on a new phone. Nobody has to be at the PC, so anyone on your Wi-Fi who knows it gets full "
+                 "control. Longer is safer: 8 or more, not a common word." if good
+                 else f"At least {store.MIN_CODE} characters. Until then new digits are used.")
+        elif m == "none":
+            t = "Careful: any device on your Wi-Fi can ask, and one click on Allow gives it full control. Press Allow only if you just tapped this PC on your phone."
+        else:
+            t = "The phone shows the digits, you type them here. A phone is asked each time, unless you tick that it may connect without asking."
+        self.code_note.setText(t)
+
+    def set_own(self, text):
+        self.st.set_own_code(server.srp.clean(text))
+        self.show_code()
+
+    def show_custom(self):
+        on = self.st.s["quality"] == "custom"
+        for _, box in self.custom:
+            box.setVisible(on)
+            self.custom_form.labelForField(box).setVisible(on)
+        if on and self.isVisible() and self.adv.isHidden():
+            self.show_advanced(True)
+
+    def set_label(self, on):
+        self.st.s["banner"] = on
+        self.st.save()
+        self.on_state(self.srv.client.name if self.srv.client else "")
+
+    def set_pairing(self, on):
+        self.st.s["pairing"] = on
+        self.st.save()
+
+    def set_auto(self, on):
+        try:
+            autostart(on)
+        except OSError as e:
+            print("autostart:", e)
+        self.auto.setChecked(autostart())
+
+    def selected(self):
+        it = self.list.selectedItems()
+        return it[0].data(QtCore.Qt.UserRole) if it else None
+
+    def show_perms(self):
+        i = self.selected()
+        self.rm.setEnabled(bool(i))
+        self.ren.setEnabled(bool(i))
+        self.trust.setEnabled(bool(i))
+        self.trust.setChecked(bool(i) and self.st.trusted(i))
+        for k, b in self.perms.items():
+            b.setEnabled(bool(i))
+            b.setChecked(bool(i) and self.st.allowed(i, k))
+
+    def rename(self):
+        i = self.selected()
+        name, ok = QtWidgets.QInputDialog.getText(self, "Rename", "Name of this phone", text=self.st.phones().get(i, ""))
+        if ok and name.strip():
+            self.set_name(i, server.clean(name))
+
+    def set_name(self, i, name):
+        self.st.set(i, name=name)
+        c = self.srv.client
+        if c and c.id == i:
+            c.name = name
+        self.on_state(c.name if c else "")
+
+    def show_speed(self):
+        c = self.srv.client
+        if c and c.streamer:
+            n, last = c.streamer.stats["frames"], getattr(c, "last_n", 0)
+            c.last_n = n
+            slow = "  \u00b7  Wi-Fi is slow, picture made lighter" if c.streamer.level else ""
+            self.status.setText(f"\u25cf  {c.name} is connected and controls this PC\n"
+                                f"{n - last} pictures/s  \u00b7  {c.streamer.delay * 1000:.0f} ms to the phone{slow}")
+
+    def on_clip(self, c, text):
+        """text None: send the PC's clipboard to phone c. Otherwise put text there and tell the waiting thread c."""
+        board = QtWidgets.QApplication.clipboard()
+        if text is None:
+            t = board.text()
+            if t:
+                threading.Thread(target=self.srv.send_clip, args=(c, t), daemon=True).start()
+        else:
+            board.setText(text)
+            c.set()
+
+    def config(self):
+        s, mons = self.st.s, capture.monitors()
+        dev = s["screen"] if s["screen"] in mons else next(iter(mons))
+        q = ((s["height"], s["mbps"], s["sharp"]) if s["quality"] == "custom"
+             else capture.QUALITY.get(s["quality"], capture.QUALITY[store.DEFAULTS["quality"]]))
+        return {"rect": mons[dev], "device": dev, "fps": s["fps"], "quality": q}
+
+    def show_ip(self):
+        self.ip.setText(f"This PC: {self.srv.name}  \u00b7  {', '.join(server.lan_ips()) or 'no network'}")
+
+    def on_state(self, name):
+        self.status.setText(f"\u25cf  {name} is connected and controls this PC" if name else
+                            "Ready. Open PC Remote on your phone (same Wi-Fi) and tap this PC.")
+        self.status.setStyleSheet("background:#1b7f4b" if name else "")
+        self.off.setEnabled(bool(name))
+        self.tray_off.setEnabled(bool(name))
+        self.tray.setToolTip(f"PC Remote: {name} is connected" if name else "PC Remote")
+        self.banner.show_for(name) if name and self.st.s["banner"] else self.banner.hide()
+        keep = self.selected() or (self.srv.client.id if self.srv.client else None)
+        self.list.clear()
+        for i, n in self.st.phones().items():
+            it = QtWidgets.QListWidgetItem(n + (f"   (last here {self.st.last(i)})" if self.st.last(i) else ""))
+            it.setData(QtCore.Qt.UserRole, i)
+            self.list.addItem(it)
+            if i == keep or len(self.st.phones()) == 1:
+                it.setSelected(True)
+        self.show_perms()
+        self.show_ip()
+
+    def on_pair(self, req):
+        self.dialog = PairDialog(req, None)
+        self.dialog.setStyleSheet(STYLE)
+        self.dialog.finished.connect(self.pair_done)
+        self.dialog.show()
+        self.dialog.activateWindow()
+        self.dialog.edit.setFocus()
+
+    def pair_done(self):
+        # Let Qt delete it on this thread. Left to Python's garbage collector it could happen on another one: crash.
+        self.dialog.timer.stop()
+        self.dialog.deleteLater()
+        self.dialog = None
+
+    def disconnect_phone(self):
+        self.srv.disconnect("Disconnected on the PC.")
+
+    def remove(self):
+        for it in self.list.selectedItems():
+            self.srv.forget(it.data(QtCore.Qt.UserRole))
+        self.on_state(self.srv.client.name if self.srv.client else "")
+
+    def open_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def hide_window(self):
+        self.hide()
+        self.tray.showMessage("PC Remote is still running", "Click its icon next to the clock to open or quit it.")
+
+    def closeEvent(self, e):
+        self.srv.stop()
+        self.banner.hide()
+        self.tray.hide()
+        e.accept()
+        QtWidgets.QApplication.quit()
+
+
+def selftest(out):
+    """PCRemote.exe --selftest result.txt : checks capture, encoder and crypto without any window or input."""
+    try:
+        name, r = next(iter(capture.monitors().items()))
+        cfg = {"rect": r, "device": name, "fps": 60, "quality": capture.QUALITY["Medium (1080p)"]}
+        got = []
+        st = capture.Streamer(lambda: cfg, lambda *a: None, lambda d: (got.append(len(d)), st.ack()), lambda b: None)
+        st.start()
+        time.sleep(2)
+        st.stop()
+        st.join(3)
+        assert store.unprotect(store.protect(b"x" * 32)) == b"x" * 32
+        pcm = []
+        snd = server.Sound(pcm.append)
+        snd.start()
+        time.sleep(1.5)
+        snd.stop()
+        snd.join(3)
+        server.AESGCM(bytes(32)).encrypt(bytes(12), b"x", None)
+        text = f"ok screen={r} frames={len(got)} bytes={sum(got)} dxgi={st.dxgi} error={st.error} sound={sum(map(len, pcm))}"
+    except Exception as e:
+        text = "FAILED " + repr(e)
+    with open(out, "w") as f:
+        f.write(text)
+
+
+if __name__ == "__main__":
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except OSError:
+        pass
+    if len(sys.argv) == 3 and sys.argv[1] == "--selftest":
+        selftest(sys.argv[2])
+        os._exit(0)
+    QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_EnableHighDpiScaling)
+    QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_UseHighDpiPixmaps)
+    app = QtWidgets.QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(QtGui.QIcon(os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "icon.png")))
+    try:
+        w = Main(store.Store())
+    except OSError as e:
+        print("cannot start:", e)
+        QtWidgets.QMessageBox.information(None, "PC Remote", "PC Remote is already running. Look for its icon next to the clock.")
+        os._exit(1)
+    w.tray.show()
+    if "--hidden" not in sys.argv:
+        w.show()
+    ctypes.windll.kernel32.SetPriorityClass(ctypes.c_void_p(-1), 0x8000)  # stay smooth while a game keeps the PC busy
+    code = app.exec_()
+    os._exit(code)  # skip interpreter teardown: the capture library must not be released (see Grabber)

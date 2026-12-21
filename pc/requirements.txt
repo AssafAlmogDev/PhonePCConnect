@@ -1,0 +1,8 @@
+PyQt5
+numpy<2
+av
+dxcam
+mss
+cryptography
+pyinstaller
+comtypes
