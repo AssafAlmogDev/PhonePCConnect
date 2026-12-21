@@ -40,7 +40,7 @@ QWidget { background:#14171c; color:#e8eaed; font-family:'Segoe UI'; font-size:1
 QPushButton { background:#262b33; border:none; border-radius:8px; padding:9px 14px }
 QPushButton:hover { background:#323944 }
 QPushButton:disabled { color:#6b727c }
-QListWidget, QComboBox, QLineEdit { background:#1d2128; border:1px solid #2c323b; border-radius:8px; padding:6px }
+QListWidget, QComboBox, QLineEdit, QSpinBox { background:#1d2128; border:1px solid #2c323b; border-radius:8px; padding:6px }
 QCheckBox { spacing:8px }
 QLabel#title { font-size:22px; font-weight:600 }
 QLabel#status { background:#1d2128; border-radius:10px; padding:14px; font-size:15px }
@@ -84,6 +84,10 @@ class Banner(QtWidgets.QLabel):
         self.show()
 
 
+# The code typed while the keyboard is still set to Hebrew: the letter printed on the same key.
+HEBREW = str.maketrans("\u05e9\u05e0\u05d1\u05d2\u05e7\u05db\u05e2\u05d9\u05df\u05d7\u05dc\u05da\u05e6\u05de\u05dd\u05e4/\u05e8\u05d3\u05d0\u05d5\u05d4'\u05e1\u05d8\u05d6", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
 class PairDialog(QtWidgets.QDialog):
     def __init__(self, req, parent):
         super().__init__(parent, QtCore.Qt.WindowStaysOnTopHint | QtCore.Qt.WindowTitleHint | QtCore.Qt.WindowCloseButtonHint)
@@ -93,11 +97,12 @@ class PairDialog(QtWidgets.QDialog):
         lay.setContentsMargins(24, 20, 24, 20)
         t = QtWidgets.QLabel(textFormat=QtCore.Qt.PlainText, wordWrap=True)
         t.setText(f"\u201c{req.name}\u201d ({req.ip}) wants to see and control this PC.\n\n"
-                  + (f"If that is your phone, type the {len(req.code)} digits it shows. If not, press No." if req.ask_code
+                  + (f"If that is your phone, type the {len(req.code)} {'digits' if req.code.isdigit() else 'letters and numbers'} it shows. If not, press No." if req.ask_code
                      else "Is that your phone, and did you just tap this PC on it?"))
-        self.edit = QtWidgets.QLineEdit(alignment=QtCore.Qt.AlignCenter, maxLength=16)
+        self.edit = QtWidgets.QLineEdit(alignment=QtCore.Qt.AlignCenter, maxLength=60)
         self.edit.setFont(QtGui.QFont("Consolas"))
-        self.edit.setStyleSheet("font-size:30px;font-family:Consolas")
+        self.edit.setStyleSheet(f"font-size:{30 if len(req.code) <= 12 else 20}px;font-family:Consolas")
+        self.edit.setMinimumWidth(300)
         self.edit.textChanged.connect(self.typed)
         self.note = QtWidgets.QLabel("")
         self.note.setStyleSheet("color:#ffaa50")
@@ -117,7 +122,7 @@ class PairDialog(QtWidgets.QDialog):
         self.accept()
 
     def typed(self, text):
-        d = "".join(c for c in text if c.isdigit())
+        d = "".join(c for c in text.upper().translate(HEBREW) if c in server.DIGITS + server.LETTERS)
         if len(d) < len(self.req.code):
             return
         if d == self.req.code:
@@ -204,11 +209,15 @@ class Main(QtWidgets.QWidget):
         lay.setSpacing(12)
         lay.addWidget(QtWidgets.QLabel("Advanced settings", objectName="title"))
         form = self.code_form = QtWidgets.QFormLayout()
-        self.code = self.combo({"New digits each time (safest)": "digits", "My own code": "own", "No code, just ask me": "none"}, "code")
+        self.code = self.combo({"New code each time (safest)": "digits", "My own code": "own", "No code, just ask me": "none"}, "code")
         self.code.currentIndexChanged.connect(self.show_code)
         form.addRow("Pairing", self.code)
-        self.digits = self.combo({f"{n} digits": n for n in (4, 6, 8, 10)}, "digits")
+        self.digits = QtWidgets.QSpinBox(minimum=store.DIGITS[0], maximum=store.DIGITS[-1], value=st.s["digits"])
+        self.digits.valueChanged.connect(lambda n: self.set_code("digits", n))
         form.addRow("Length", self.digits)
+        self.letters = QtWidgets.QCheckBox("Letters too, not only digits", checked=st.s["letters"])
+        self.letters.clicked.connect(lambda on: self.set_code("letters", on))
+        form.addRow("Use", self.letters)
         self.own = QtWidgets.QLineEdit(st.own_code(), maxLength=64, placeholderText="any letters, numbers, signs")
         self.own.textChanged.connect(self.set_own)
         form.addRow("My code", self.own)
@@ -280,19 +289,23 @@ class Main(QtWidgets.QWidget):
 
     def show_code(self, *_):
         m = self.st.s["code"]
-        for field, on in ((self.digits, m == "digits"), (self.own, m == "own")):
+        for field, on in ((self.digits, m == "digits"), (self.letters, m == "digits"), (self.own, m == "own")):
             field.setVisible(on)
             self.code_form.labelForField(field).setVisible(on)
         if m == "own":
             good = self.st.code_mode() == "own"
             t = ("Type this code on a new phone. Nobody has to be at the PC, so anyone on your Wi-Fi who knows it gets full "
                  "control. Longer is safer: 8 or more, not a common word." if good
-                 else f"At least {store.MIN_CODE} characters. Until then new digits are used.")
+                 else f"At least {store.MIN_CODE} characters. Until then a new code is made each time.")
         elif m == "none":
             t = "Careful: any device on your Wi-Fi can ask, and one click on Allow gives it full control. Press Allow only if you just tapped this PC on your phone."
         else:
-            t = "The phone shows the digits, you type them here. A phone is asked each time, unless you tick that it may connect without asking."
+            t = "The phone shows the code, you type it here. It is asked again after you leave the app, not when you only minimise it."
         self.code_note.setText(t)
+
+    def set_code(self, key, value):
+        self.st.s[key] = value
+        self.st.save()
 
     def set_own(self, text):
         self.st.set_own_code(server.srp.clean(text))
@@ -357,6 +370,8 @@ class Main(QtWidgets.QWidget):
             slow = "  \u00b7  Wi-Fi is slow, picture made lighter" if c.streamer.level else ""
             self.status.setText(f"\u25cf  {c.name} is connected and controls this PC\n"
                                 f"{n - last} pictures/s  \u00b7  {c.streamer.delay * 1000:.0f} ms to the phone{slow}")
+        elif self.away and not self.srv.waiting():
+            self.on_state("")
 
     def on_clip(self, c, text):
         """text None: send the PC's clipboard to phone c. Otherwise put text there and tell the waiting thread c."""
@@ -380,11 +395,13 @@ class Main(QtWidgets.QWidget):
         self.ip.setText(f"This PC: {self.srv.name}  \u00b7  {', '.join(server.lan_ips()) or 'no network'}")
 
     def on_state(self, name):
+        self.away = "" if name else self.srv.waiting()
         self.status.setText(f"\u25cf  {name} is connected and controls this PC" if name else
+                            f"{self.away} is minimised. It can come back without the code, unless you press Disconnect." if self.away else
                             "Ready. Open PC Remote on your phone (same Wi-Fi) and tap this PC.")
         self.status.setStyleSheet("background:#1b7f4b" if name else "")
-        self.off.setEnabled(bool(name))
-        self.tray_off.setEnabled(bool(name))
+        self.off.setEnabled(bool(name or self.away))
+        self.tray_off.setEnabled(bool(name or self.away))
         self.tray.setToolTip(f"PC Remote: {name} is connected" if name else "PC Remote")
         self.banner.show_for(name) if name and self.st.s["banner"] else self.banner.hide()
         keep = self.selected() or (self.srv.client.id if self.srv.client else None)

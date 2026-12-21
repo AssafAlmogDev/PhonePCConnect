@@ -31,6 +31,8 @@ open class Link(
     private val net: Net,
     private val events: Events,
     private val beaconPort: Int = BEACON_PORT,
+    /** Was connected, and the user has not left since: the PC then does not ask for the code again. */
+    @Volatile var resume: Boolean = false,
 ) {
     interface Events {
         fun onStatus(text: String)
@@ -79,11 +81,12 @@ open class Link(
 
     fun start() = thread.start()
 
-    fun close() {
+    /** minimised: the user will be back. */
+    fun close(minimised: Boolean = false) {
         running = false
         runCatching { sender.execute {
             // Closing with unread video in the pipe would throw our goodbye away: keep reading until the PC hangs up.
-            send(BYE)
+            send(BYE, if (minimised) byteArrayOf(1) else ByteArray(0))
             runCatching { thread.join(700) }
             stop()
         } }
@@ -201,7 +204,7 @@ open class Link(
         val k: ByteArray
         if (old != null) {
             k = old
-            val msg = byteArrayOf(1) + phoneId + mine
+            val msg = byteArrayOf(if (resume && hello.version >= 3) 4 else 1) + phoneId + mine
             t = sha(hello.raw + msg)
             out.write(msg + hmac(k, "client".toByteArray() + t))
             val answer = inp.readByte().toInt()
@@ -234,7 +237,7 @@ open class Link(
             out.write(mine)
             t = sha(hello.raw + msg + n2 + mine)
             k = hmac(secret, "pair".toByteArray() + t)
-            if (hello.mode == "none") ev?.onAskAllow() else ev?.onCode(code(t, hello.digits))
+            if (hello.mode == "none") ev?.onAskAllow() else ev?.onCode(code(t, hello.digits, hello.letters))
             s.soTimeout = 130_000
             when (inp.readByte().toInt()) {
                 1 -> Unit
@@ -248,6 +251,7 @@ open class Link(
         if (!MessageDigest.isEqual(proof, hmac(k, "server".toByteArray() + t)))
             throw Over("This is not the PC you paired with. Not connecting.")
         if (old == null) { key = k; events.onPaired(k) }
+        resume = true
         val prk = hmac(k, secret + t)
         val rx = Sealer(hmac(prk, "s2c".toByteArray()))
         tx = Sealer(hmac(prk, "c2s".toByteArray()))
@@ -316,8 +320,12 @@ open class Link(
         private fun hmac(key: ByteArray, data: ByteArray): ByteArray =
             Mac.getInstance("HmacSHA256").run { init(SecretKeySpec(key, "HmacSHA256")); doFinal(data) }
 
-        private fun code(t: ByteArray, digits: Int) =
-            BigInteger(1, sha("code".toByteArray() + t).copyOf(8)).mod(BigInteger.TEN.pow(digits)).toString().padStart(digits, '0')
+        private fun code(t: ByteArray, n: Int, letters: Boolean): String {
+            val h = sha("code".toByteArray() + t)
+            var v = BigInteger(1, if (letters || n > 10) h else h.copyOf(8))
+            val abc = if (letters) "ABCDEFGHJKMNPQRSTUVWXYZ23456789" else "0123456789"
+            return CharArray(n).also { for (i in n - 1 downTo 0) { val (q, r) = v.divideAndRemainder(BigInteger.valueOf(abc.length.toLong())); it[i] = abc[r.toInt()]; v = q } }.concatToString()
+        }
 
         private fun decode(point: ByteArray) = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(X509 + point))
 

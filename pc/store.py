@@ -9,9 +9,10 @@ import uuid
 from ctypes import wintypes as wt
 
 DIR = os.path.join(os.environ.get("APPDATA", "."), "PCRemote")
-DEFAULTS = {"quality": "Medium (1080p)", "fps": 60, "screen": "", "digits": 6, "pairing": True, "code": "digits", "own": "",
+DEFAULTS = {"quality": "Medium (1080p)", "fps": 60, "screen": "", "digits": 6, "letters": False, "pairing": True, "code": "digits", "own": "",
             "height": 1080, "mbps": 15, "sharp": 21, "banner": True}
 MIN_CODE = 4
+DIGITS = range(4, 21)
 PERMS = {"see": "See the screen", "mouse": "Use the mouse", "type": "Type", "clip": "Copy and paste", "sound": "Hear the sound"}
 
 
@@ -53,7 +54,7 @@ class Store:
             pass
         if self.s["fps"] not in (15, 20, 30, 45, 60):
             self.s["fps"] = 60
-        if self.s["digits"] not in (4, 6, 8, 10):
+        if self.s["digits"] not in DIGITS:
             self.s["digits"] = 6
         self.s.setdefault("id", uuid.uuid4().hex)
         self.s.setdefault("phones", {})  # id -> {"name", "key"}

@@ -35,6 +35,7 @@ You need both. In Windows and on the phone the app is called **PC Remote**.
 1. **PC:** open `PCRemote.exe`. It is not signed, so Windows may warn: *More info > Run anyway*. If the firewall asks, *Allow* on private networks.
 2. **Phone:** install `PCRemote.apk` (allow "install unknown apps" if asked), open it and tap your PC. Both must be on the same Wi-Fi.
 3. The phone shows 6 digits: type them on the PC. Tick *Don't ask this phone again* if you want to skip this next time.
+   Minimising the app or locking the phone keeps the session: the code is only asked again after you leave (Back twice or ✕).
 
 ## On the phone
 
@@ -59,7 +60,7 @@ the text to the phone, *Paste* puts the phone's copied text on the PC. In games 
 For **each phone**: see the screen, use the mouse, type, copy and paste, hear the sound, connect without the code, rename, remove.
 
 **Advanced settings:**
-- **Pairing:** new digits each time (4 to 10), your own code with any characters, or no code and just an *Allow* button
+- **Pairing:** a new code each time (4 to 20 long, digits or letters too), your own code with any characters, or no code and just an *Allow* button
 - Stop new phones from pairing, hide the "phone connected" label, start with Windows
 - Your own resolution, data limit and sharpness (choose *Custom* under Picture)
 
@@ -74,8 +75,8 @@ For **each phone**: see the screen, use the mouse, type, copy and paste, hear th
 
 ## Security
 
-Every connection uses a fresh P-256 key exchange and AES-256-GCM. The pairing digits are worked out from both sides' keys, so somebody
-in the middle would show up as different digits; your own code is checked with SRP-6a, so it can't be guessed by listening, and wrong
+Every connection uses a fresh P-256 key exchange and AES-256-GCM. The pairing code is worked out from both sides' keys, so somebody
+in the middle would show up as a different code; your own code is checked with SRP-6a, so it can't be guessed by listening, and wrong
 tries get slower and slower. Only home-network addresses are accepted. Keys are kept encrypted for your Windows user, and in the phone
 app's private storage. "No code" mode is the weakest: anyone on your Wi-Fi can ask, and one click on *Allow* lets them in.
 

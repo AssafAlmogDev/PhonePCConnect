@@ -8,7 +8,7 @@ object LinkMain {
         val port = a[0].toInt(); val beacon = a[1].toInt()
         val net = object : Net() { override fun localIp(): String? = System.getProperty("me") }
         val id = ByteArray(16) { 7 }
-        var key: ByteArray? = null; var link: Link? = null; var pc: Pc? = null; var frames = 0; var slow = 0L; var heard = 0; var sounds = 0
+        var key: ByteArray? = null; var link: Link? = null; var pc: Pc? = null; var frames = 0; var resume = false; var slow = 0L; var heard = 0; var sounds = 0
         val out = File(a[2]).outputStream()
         fun say(s: String) = synchronized(System.out) { println(s.replace("\n", " ")); System.out.flush() }
         val ev = object : Link.Events {
@@ -35,8 +35,10 @@ object LinkMain {
                 "find" -> { lateinit var f: Finder; f = Finder(net, { if (pc == null) { pc = it; say("found ${it.name} ${it.ip} ${it.port}") }; f.stop() }, port, beacon); f.start() }
                 "wrongport" -> pc = pc!!.let { Pc(it.id, it.name, it.ip, 1) }
                 "badkey" -> key = ByteArray(32)
-                "connect" -> link = Link(pc!!, id, "Test phone", key, net, ev, beacon).also { it.start() }
+                "connect" -> link = Link(pc!!, id, "Test phone", key, net, ev, beacon, resume).also { it.start() }
                 "close" -> { link!!.close(); say("closed") }
+                "minimise" -> { resume = link!!.resume; link!!.close(true); say("closed") }
+                "fresh" -> resume = false
                 "die" -> Runtime.getRuntime().halt(1)
                 "frames" -> say("frames $frames")
                 "move" -> link!!.move(p[0].toFloat(), p[1].toFloat())

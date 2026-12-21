@@ -50,11 +50,14 @@ def main():
         return list(log)
     try:
         ph.do("find"); check("discovery", ph.wait("found").startswith(w.srv.name))
-        for n in (4, 10):
-            st.s["digits"] = n; ph.do("connect"); c = ph.wait("code"); up()
-            check(f"{n} digit code", len(c) == n and c == w.dialog.req.code)
+        for n, abc in ((4, False), (10, False), (13, False), (5, True), (20, True)):
+            w.digits.setValue(n); w.letters.isChecked() == abc or w.letters.click(); ph.do("connect"); c = ph.wait("code"); up()
+            check(f"code of {n}" + (" with letters" if abc else ""), len(c) == n and c == w.dialog.req.code and (abc or c.isdigit()), c)
             w.dialog.reject(); check("refused", "cancelled" in ph.wait("end")); w.srv.ignore.clear()
-        st.s["digits"] = 6
+        heb = {v: k for k, v in pcapp.HEBREW.items()}
+        ph.do("connect"); c = ph.wait("code"); up(); w.dialog.edit.setText("".join(chr(heb[ord(x)]) if ord(x) in heb else x for x in c)[:9] + " " + c[9:].lower())
+        ph.wait("paired"); check("typed small, with a space, on a Hebrew keyboard", len(st.phones()) == 1); w.srv.forget("07" * 16); ph.wait("end"); ph.do("connect"); ph.wait("forgotten"); ph.wait("end")
+        w.digits.setValue(6); w.letters.click()
         st.s["code"] = "none"; ph.do("connect"); ph.wait("askallow"); up()
         check("no code: PC asks", not w.dialog.req.ask_code and not st.phones()); w.dialog.reject(); ph.wait("end"); w.srv.ignore.clear()
         ph.do("connect"); ph.wait("askallow"); up(); w.dialog.yes(); ph.wait("paired"); ph.wait("video"); check("Allow pairs", len(st.phones()) == 1)
@@ -120,6 +123,14 @@ def main():
         back = lambda: (ph.do("close"), ph.wait("closed"), until(lambda: not w.srv.client), ph.drain(), ph.do("connect"))
         back(); c = ph.wait("code"); up(); check("asks again each time", not w.srv.client); w.dialog.edit.setText(c); ph.wait("config")
         check("name and permissions stay", "Kitchen phone" in w.status.text() and not st.allowed(pid, "clip") and "last here" in w.list.item(0).text() and len(st.phones()) == 1)
+        away = lambda: (ph.do("minimise"), ph.wait("closed"), until(lambda: not w.srv.client), ph.drain())
+        w.srv.dropped.clear()
+        for _ in range(2):
+            away(); check("minimised", until(lambda: "minimised" in w.status.text()) and w.off.isEnabled()); ph.do("connect"); ph.wait("config"); check("comes back without the code", not w.dialog)
+        away(); ph.do("fresh"); ph.do("connect"); c = ph.wait("code"); up(); check("closed after minimising: asks", not w.srv.client); w.dialog.edit.setText(c); ph.wait("config")
+        away(); w.disconnect_phone(); check("disconnected while minimised", "Ready" in w.status.text() and not w.off.isEnabled())
+        ph.do("connect"); c = ph.wait("code"); up(); w.dialog.edit.setText(c); ph.wait("config")
+        away(); w.srv.paused[pid] = 0; ph.do("connect"); c = ph.wait("code"); up(); check("too long ago: asks", True); w.dialog.edit.setText(c); ph.wait("config")
         w.srv.client.ch.sock.close(); ph.drain(); ph.wait("config"); check("a Wi-Fi drop does not ask", not w.dialog)
         st.s["pairing"] = False; back(); c = ph.wait("code"); up(); check("known phone may give the code though new ones are off", True)
         w.dialog.trust.click(); w.dialog.edit.setText(c); ph.wait("config"); st.s["pairing"] = True
@@ -131,7 +142,7 @@ def main():
     finally:
         if len(st.phones()) == 0:
             st.add("aa" * 16, "My phone", b"x" * 32); st.seen("aa" * 16); w.on_state("")
-        w.srv.name = "MY-PC"; pcapp.server.lan_ips = lambda: ["192.168.1.20"]; w.show_ip(); w.show_advanced(True); w.code.setCurrentIndex(1); spin(.1); w.adjustSize()
+        w.srv.name = "MY-PC"; pcapp.server.lan_ips = lambda: ["192.168.1.20"]; w.show_ip(); w.show_advanced(True); w.code.setCurrentIndex(0); w.letters.click(); w.digits.setValue(8); spin(.1); w.adjustSize()
         w.grab().save(os.path.join(folder, "window.png")); w.quality.setCurrentIndex(w.quality.count() - 1); spin(.1); w.grab().save(os.path.join(folder, "custom.png")); print("files in", folder)
         ph.p.kill(); w.close(); spin(0.3)
     print("ALL OK" if all(results) else "SOME FAILED", f"{sum(results)}/{len(results)}", flush=True)

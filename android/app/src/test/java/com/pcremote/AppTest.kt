@@ -11,6 +11,7 @@ import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.TextView
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -183,6 +184,16 @@ class AppTest {
         p.edit().clear().commit()
     }
 
+    @Test fun minimising() {
+        val i = Intent().putExtra("id", "a").putExtra("name", "PC").putExtra("ip", "127.0.0.1").putExtra("port", 9)
+        val c = Robolectric.buildActivity(RemoteActivity::class.java, i).setup()
+        assertFalse(c.get().link!!.resume); c.get().link!!.resume = true
+        c.pause().stop(); c.start().resume(); assertTrue(c.get().link!!.resume)
+        val b = android.os.Bundle(); c.pause().stop().saveInstanceState(b).destroy()   // Android needed the memory
+        assertTrue(Robolectric.buildActivity(RemoteActivity::class.java, i).setup(b).get().link!!.resume)
+        assertFalse(Robolectric.buildActivity(RemoteActivity::class.java, i).setup().get().link!!.resume)   // opened anew
+    }
+
     @Test fun ownCode() {
         val a = remote(); a.onAskCode(true); idle()
         val d = org.robolectric.shadows.ShadowDialog.getLatestDialog() as android.app.AlertDialog
@@ -199,7 +210,7 @@ class AppTest {
         find(m.window.decorView) { it is TextView && it.isClickable && it.text.startsWith("DESKTOP") }!!.performClick()
         assertEquals("a", shadowOf(m).nextStartedActivity.getStringExtra("id"))
         find(m.window.decorView) { it.contentDescription == "Settings" }!!.performClick(); idle(); shot(m.window.decorView, "settings_normal")
-        val a = remote(true); a.onCode("042917"); idle(); shot(a.window.decorView, "code")
+        val a = remote(true); a.onCode("K7MP2XWQ4RTB"); idle(); shot(a.window.decorView, "code_letters"); a.onCode("042917"); idle(); shot(a.window.decorView, "code")
         a.onStatus(""); a.onBlocked(true); idle(); shot(a.window.decorView, "remote_portrait")
         a.onEnd("bye"); idle(); assertTrue(a.isFinishing)
     }

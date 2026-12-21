@@ -85,6 +85,7 @@ class RemoteActivity : Activity(), Link.Events, Gestures.Out, Typing.Out {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        resume = b?.getBoolean("resume") ?: false
         pc = Pc(intent.getStringExtra("id")!!, intent.getStringExtra("name")!!, intent.getStringExtra("ip")!!, intent.getIntExtra("port", PORT))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= 28) window.attributes = window.attributes.apply {
@@ -339,10 +340,15 @@ class RemoteActivity : Activity(), Link.Events, Gestures.Out, Typing.Out {
     override fun onWindowFocusChanged(on: Boolean) { super.onWindowFocusChanged(on); if (on) fullscreen() }
 
     // -- life: connected only while on screen
+    /** Connected before, and only minimised since. Android keeps it when it closes the app to save memory; leaving or swiping it away forgets it. */
+    private var resume = false
+
+    override fun onSaveInstanceState(b: Bundle) { super.onSaveInstanceState(b); b.putBoolean("resume", link?.resume ?: resume) }
+
     override fun onStart() {
         super.onStart()
         val name = Settings.Global.getString(contentResolver, "device_name") ?: Build.MODEL ?: "Phone"
-        link = Link(pc, keys.phoneId, name, keys.get(pc.id), WifiNet(this), this).also { it.start() }
+        link = Link(pc, keys.phoneId, name, keys.get(pc.id), WifiNet(this), this, resume = resume).also { it.start() }
         wifi.on()
         ui.postDelayed(report, 5000)
     }
@@ -368,7 +374,7 @@ class RemoteActivity : Activity(), Link.Events, Gestures.Out, Typing.Out {
         ui.removeCallbacksAndMessages(null)
         gestures.cancel()
         mods = 0
-        link?.close()
+        link?.let { resume = it.resume; it.close(minimised = !isFinishing) }
         link = null
         cfg = null
         decoder?.configure(null)
@@ -392,8 +398,8 @@ class RemoteActivity : Activity(), Link.Events, Gestures.Out, Typing.Out {
     override fun onCode(code: String) = ui {
         say(android.text.SpannableStringBuilder("Type this code on ${pc.name}:\n\n").apply {
             val n = length
-            append(code.take(3) + " " + code.drop(3))
-            setSpan(android.text.style.RelativeSizeSpan(3f), n, length, 0)
+            append(code.chunked(if (code.length < 7 && code.length != 4 || code.length == 9) 3 else 4).joinToString(" "))
+            setSpan(android.text.style.RelativeSizeSpan(if (code.length <= 8) 3f else 2f), n, length, 0)
             setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD), n, length, 0)
             append("\n\nTo skip this next time, tick \"Don't ask this phone again\" there.")
         })

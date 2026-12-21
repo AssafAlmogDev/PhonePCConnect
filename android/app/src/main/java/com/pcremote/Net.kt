@@ -24,7 +24,7 @@ open class Net {
 class Pc(val id: String, val name: String, val ip: String, val port: Int)
 
 /** First thing the PC says on a connection. raw = the exact bytes, they are part of the pairing check. */
-class Hello(val raw: ByteArray, val id: String, val name: String, val point: ByteArray, val digits: Int, val version: Int, val mode: String)
+class Hello(val raw: ByteArray, val id: String, val name: String, val point: ByteArray, val digits: Int, val letters: Boolean, val version: Int, val mode: String)
 
 object Lan {
     fun dial(net: Net, ip: String, port: Int, timeout: Int): Socket? {
@@ -46,7 +46,7 @@ object Lan {
         val rest = ByteArray(n + 16 + 65).also { i.readFully(it) }
         val o = JSONObject(String(rest, 0, n))
         return Hello(head + rest, o.getString("id"), o.getString("name"), rest.copyOfRange(n + 16, rest.size),
-            o.optInt("digits", 6).coerceIn(4, 10), o.optInt("v", 1), o.optString("mode", "digits"))
+            o.optInt("digits", 6).coerceIn(4, 20), o.optBoolean("letters"), o.optInt("v", 1), o.optString("mode", "digits"))
     }
 
     /** Is there a PC Remote at this address? */

@@ -1,16 +1,16 @@
 """LAN side: discovery beacon, pairing, encrypted connection.
 
 After TCP connect (the PC always plays the "server" role, whoever dialled):
-  PC -> phone    "PCR1" + u16 length + json {id, name, digits, mode, v} + nonceS[16] + ecdhS[65]
+  PC -> phone    "PCR1" + u16 length + json {id, name, digits, letters, mode, v} + nonceS[16] + ecdhS[65]
 Paired phone:
-  phone -> PC    1 + phoneId[16] + nonceC[16] + ecdhC[65] + HMAC(key, "client" + T)
+  phone -> PC    1 (or 4 = "I was only minimised", v3) + phoneId[16] + nonceC[16] + ecdhC[65] + HMAC(key, "client" + T)
   PC -> phone    1 + HMAC(key, "server" + T)     or 0 = "I don't know this phone",
-                 6 = "I do, but its owner wants the code each time": pair again. Not after a short Wi-Fi drop.
+                 6 = "I do, but its owner wants the code each time": pair again. Not after a short Wi-Fi drop or minimising.
 Pairing (needs a person at the PC):
   phone -> PC    2 + phoneId[16] + SHA256(nonceC + ecdhC) + u8 length + phone name
   PC -> phone    nonce2[16]
   phone -> PC    nonceC[16] + ecdhC[65]
-  Both sides now work out the same digits (4 to 10, the PC decides) from T. The phone shows them, the user types them on the PC.
+  Both sides now work out the same code (4 to 20 digits, or letters too: the PC decides) from T. The phone shows them, the user types them on the PC.
   PC -> phone    1 + HMAC(key, "server" + T)     or 2 = refused, 3 = busy, 4 = new phones not allowed
   key = HMAC(ecdh secret, "pair" + T), remembered by both.
   With "No code" on the PC it is the same, but the PC only asks Allow or No.
@@ -27,7 +27,7 @@ made from the pairing key AND this connection's ECDH, so recorded traffic stays 
 PC sends 1=config json, 2=video, 3=ping, 4=screen blocked (u8), 5=goodbye (text), 6=pointer shape (hot x, hot y i16,
 w, h u8, zlib rgba), 7=pointer (u8 flags: 1 on this screen, 2 shown; x, y u16), 8=permissions json, 9=clipboard text,
 10=sound (48 kHz stereo 16-bit little endian).
-Phone sends 10=ack, 11=need keyframe, 12=bye, 3=ping reply, 13=stats json, 14=copy (Ctrl+C, then send me the clipboard),
+Phone sends 10=ack, 11=need keyframe, 12=bye (payload 1 = only minimised), 3=ping reply, 13=stats json, 14=copy (Ctrl+C, then send me the clipboard),
 15=paste this text, 16=sound on/off (u8), 20..26=input (see inject.py). What a phone may do is checked here, for every message.
 """
 import ctypes
@@ -54,11 +54,23 @@ from capture import Pointer, Streamer
 from store import PERMS
 
 PORT, BEACON_PORT = 47821, 47822
-VERSION = 2
+VERSION = 3
 CONFIG, VIDEO, PING, BLOCKED, GOODBYE, SHAPE, POINTER, ALLOWED, CLIP, SOUND = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 ACK, KEYFRAME, BYE, STATS, COPY, PASTE, WANT_SOUND = 10, 11, 12, 13, 14, 15, 16
 PAIR_SECONDS = 120
 DROP_SECONDS = 120  # back within this time after a lost connection: no code
+PAUSE_SECONDS = 12 * 3600  # the same for an app that was minimised, not left
+DIGITS, LETTERS = "0123456789", "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # without the ones that look alike
+
+
+def make_code(t, n, letters):
+    """The code both sides work out from T. Up to 10 digits: as in version 2."""
+    h = hashlib.sha256(b"code" + t).digest()
+    v, abc, out = int.from_bytes(h if letters or n > 10 else h[:8], "big"), LETTERS if letters else DIGITS, ""
+    for _ in range(n):
+        v, i = divmod(v, len(abc))
+        out = abc[i] + out
+    return out
 
 
 def mac(key, *parts):
@@ -179,6 +191,7 @@ class Server:
         self.slots = threading.BoundedSemaphore(16)  # connections that have not proved who they are
         self.pairing = threading.Lock()              # one question on the screen at a time
         self.dropped = {}                            # phone id -> until when it may return without the code
+        self.paused = {}                             # phone id -> until when its minimised app may return without the code
         self.again = {}                              # phone id -> until when it may give the code again
         self.ignore = {}                             # ip -> until when, after "No"
         self.wrong, self.locked_until = 0, 0.0       # own code: guesses get slower and slower
@@ -200,12 +213,22 @@ class Server:
     def disconnect(self, why, phone_id=None):
         with self.lock:
             c = self.client
-            if not c or phone_id not in (None, c.id):
+            for i in [phone_id] if phone_id else list(self.paused):
+                self.paused.pop(i, None)
+            if c and phone_id not in (None, c.id):
+                return
+            if not c:
+                self.on_state("")
                 return
             self.client = None
             self.dropped.pop(c.id, None)
         self._goodbye(c, why)
         self.on_state("")
+
+    def waiting(self):
+        """Name of a phone whose app is only minimised, or ""."""
+        now, names = time.monotonic(), self.store.phones()
+        return next((names[i] for i, t in reversed(list(self.paused.items())) if t > now and i in names), "")
 
     def forget(self, phone_id):
         self.store.remove(phone_id)
@@ -320,8 +343,8 @@ class Server:
     def _handshake(self, s, ip):
         s.settimeout(5)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        digits, mode_now = self.store.s["digits"], self.store.code_mode()
-        info = json.dumps({"id": self.store.s["id"], "name": self.name, "digits": digits,
+        digits, letters, mode_now = self.store.s["digits"], self.store.s["letters"], self.store.code_mode()
+        info = json.dumps({"id": self.store.s["id"], "name": self.name, "digits": digits, "letters": letters,
                            "mode": mode_now, "v": VERSION}).encode()
         priv = ec.generate_private_key(ec.SECP256R1())
         hello = (b"PCR1" + struct.pack(">H", len(info)) + info + os.urandom(16)
@@ -334,7 +357,7 @@ class Server:
         def shared(point):
             return priv.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), point))
 
-        if mode == b"\x01":
+        if mode in (b"\x01", b"\x04"):
             nc, pk = recv_exact(s, 16), recv_exact(s, 65)
             proof = recv_exact(s, 32)
             t = hashlib.sha256(hello + mode + phone_id + nc + pk).digest()
@@ -343,7 +366,8 @@ class Server:
                 s.sendall(b"\x00")
                 raise PermissionError("unknown phone")
             c, now = self.client, time.monotonic()
-            if not (self.store.trusted(pid) or self.dropped.get(pid, 0) > now or (c and c.id == pid)):
+            back = mode == b"\x04" and self.paused.get(pid, 0) > now
+            if not (back or self.store.trusted(pid) or self.dropped.get(pid, 0) > now or (c and c.id == pid)):
                 self.again[pid] = now + 300
                 s.sendall(b"\x06")
                 raise PermissionError("code needed again")
@@ -363,8 +387,7 @@ class Server:
             secret = shared(reveal[16:])
             t = hashlib.sha256(hello + mode + phone_id + commit + bytes([len(raw)]) + raw + n2 + reveal).digest()
             name = clean(raw.decode("utf-8", "ignore"))
-            code = int.from_bytes(hashlib.sha256(b"code" + t).digest()[:8], "big") % 10 ** digits
-            trust = self._ask(s, ip, name, f"{code:0{digits}d}", mode_now != "none")
+            trust = self._ask(s, ip, name, make_code(t, digits, letters), mode_now != "none")
             key = mac(secret, b"pair", t)
             self.store.add(pid, name, key)
             if trust:
@@ -429,7 +452,7 @@ class Server:
 
     def _serve(self, s, ip):
         c = inj = None
-        left = False
+        left = paused = False
         try:
             try:
                 c = self._handshake(s, ip)
@@ -495,7 +518,7 @@ class Server:
                 elif kind == KEYFRAME:
                     c.streamer.want_key = True
                 elif kind == BYE:
-                    left = True
+                    left, paused = True, p == b"\x01"
                     break
         except Exception as e:
             print("connection ended:", ip, repr(e))
@@ -509,8 +532,11 @@ class Server:
                     mine = self.client is c
                     if mine:
                         self.client = None
+                        self.paused.pop(c.id, None)
                         if left:
                             self.dropped.pop(c.id, None)
+                            if paused:
+                                self.paused[c.id] = time.monotonic() + PAUSE_SECONDS
                         else:
                             self.dropped[c.id] = time.monotonic() + DROP_SECONDS
                 if mine:
