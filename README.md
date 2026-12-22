@@ -1,5 +1,5 @@
 # PhonePCConnect – control your PC from your Android phone
-
+kofi: [Donate Here](https://ko-fi.com/asafusa553))
 **Free, open-source remote desktop for Windows and Android over your own Wi-Fi.** See your PC screen live on your phone, use the
 phone as a touchpad mouse and keyboard, and hear the PC's sound. No account, no cloud, no ads.
 
